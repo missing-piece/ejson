@@ -11,29 +11,38 @@ import (
 
 	"github.com/Shopify/ejson/crypto"
 	ejsonjson "github.com/Shopify/ejson/json"
-	"pgregory.net/rapid"
+	"hegel.dev/go/hegel"
+)
+
+const (
+	propHexChars   = "0123456789abcdef"
+	propB64Chars   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+	propLineChars  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
 // genSafePlaintext generates arbitrary valid UTF-8 plaintexts including empty
 // strings, newlines, quotes, HTML characters, and strings that look similar to
 // boxed messages without being canonical EJ[v:...] envelopes.
-func genSafePlaintext() *rapid.Generator[string] {
-	return rapid.OneOf(
-		rapid.StringN(0, 32, 64),
-		rapid.SampledFrom([]string{
-			"",
-			"line1\nline2\r\nline3",
-			`quoted "text" and \backslash`,
-			"<tag>&amp;</tag>",
-			"EJ[02:0123456789abcdef0123456789abcdef:0:AAAA]",
-			"EJ[+2:0123456789abcdef0123456789abcdef:0:AAAA]",
-			"EJ[0:not-canonical]",
-			"EJ[1:hunter2]",
-		}),
-	).Filter(func(s string) bool {
-		_, err := crypto.BoxedMessageVersion([]byte(s))
-		return err != nil
-	})
+func genSafePlaintext() hegel.Generator[string] {
+	return hegel.Filter(
+		hegel.OneOf(
+			hegel.Text().MaxSize(32),
+			hegel.SampledFrom([]string{
+				"",
+				"line1\nline2\r\nline3",
+				`quoted "text" and \backslash`,
+				"<tag>&amp;</tag>",
+				"EJ[02:0123456789abcdef0123456789abcdef:0:AAAA]",
+				"EJ[+2:0123456789abcdef0123456789abcdef:0:AAAA]",
+				"EJ[0:not-canonical]",
+				"EJ[1:hunter2]",
+			}),
+		),
+		func(s string) bool {
+			_, err := crypto.BoxedMessageVersion([]byte(s))
+			return err != nil
+		},
+	)
 }
 
 func stripSessionFields(m map[string]any) map[string]any {
@@ -53,7 +62,7 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 	v2Key1 := newTestKey(t, "v2")
 	v2Key2 := newTestKey(t, "v2")
 
-	rapid.Check(t, func(t *rapid.T) {
+	hegel.Test(t, func(ht *hegel.T) {
 		hasActiveString := false
 		var genVal func(depth int, underUnderscore bool) any
 		genVal = func(depth int, underUnderscore bool) any {
@@ -61,30 +70,30 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 			if depth >= 2 {
 				maxKind = 3
 			}
-			switch rapid.IntRange(0, maxKind).Draw(t, "valKind") {
+			switch hegel.Draw(ht, hegel.Integers(0, maxKind)) {
 			case 0:
 				if !underUnderscore {
 					hasActiveString = true
 				}
-				return genSafePlaintext().Draw(t, "str")
+				return hegel.Draw(ht, genSafePlaintext())
 			case 1:
-				return float64(rapid.IntRange(-10000, 10000).Draw(t, "num"))
+				return float64(hegel.Draw(ht, hegel.Integers(-10000, 10000)))
 			case 2:
-				return rapid.Bool().Draw(t, "bool")
+				return hegel.Draw(ht, hegel.Booleans())
 			case 3:
 				return nil
 			case 4:
-				n := rapid.IntRange(0, 4).Draw(t, "arrLen")
+				n := hegel.Draw(ht, hegel.Integers(0, 4))
 				arr := make([]any, n)
 				for i := range n {
 					arr[i] = genVal(depth+1, underUnderscore)
 				}
 				return arr
 			default:
-				n := rapid.IntRange(0, 3).Draw(t, "objLen")
+				n := hegel.Draw(ht, hegel.Integers(0, 3))
 				obj := make(map[string]any, n)
 				for i := range n {
-					u := rapid.Bool().Draw(t, "underscore")
+					u := hegel.Draw(ht, hegel.Booleans())
 					prefix := ""
 					if u {
 						prefix = "_"
@@ -95,11 +104,11 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 			}
 		}
 
-		topCount := rapid.IntRange(0, 6).Draw(t, "topCount")
+		topCount := hegel.Draw(ht, hegel.Integers(0, 6))
 		plainObj := make(map[string]any, topCount+1)
 		plainObj[ejsonjson.PublicKeyField] = v2Key1.pub
 		for i := range topCount {
-			u := rapid.Bool().Draw(t, "topUnderscore")
+			u := hegel.Draw(ht, hegel.Booleans())
 			prefix := ""
 			if u {
 				prefix = "_"
@@ -108,13 +117,15 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 		}
 		plainBytes, err := stdjson.MarshalIndent(plainObj, "", "  ")
 		if err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 
 		// Optionally exercise raw multiline literals (pasted PEM-style secrets).
 		inputBytes := plainBytes
-		if rapid.Bool().Draw(t, "rawMultiline") {
-			rawLine := rapid.StringMatching(`[A-Za-z0-9_-]{1,12}`).Draw(t, "ml1") + "\n" + rapid.StringMatching(`[A-Za-z0-9_-]{1,12}`).Draw(t, "ml2")
+		if hegel.Draw(ht, hegel.Booleans()) {
+			ml1 := hegel.Draw(ht, hegel.Text().Alphabet(propLineChars).MinSize(1).MaxSize(12))
+			ml2 := hegel.Draw(ht, hegel.Text().Alphabet(propLineChars).MinSize(1).MaxSize(12))
+			rawLine := ml1 + "\n" + ml2
 			plainObj["multiline_raw"] = rawLine
 			hasActiveString = true
 			inputBytes = []byte(strings.TrimSuffix(string(plainBytes), "\n}") + ",\n  \"multiline_raw\": \"" + rawLine + "\"\n}")
@@ -123,48 +134,48 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 		// 1. Encrypt.
 		var enc1 bytes.Buffer
 		if _, err := Encrypt(bytes.NewReader(inputBytes), &enc1); err != nil {
-			t.Fatalf("Encrypt: %v\ninput:\n%s", err, inputBytes)
+			ht.Fatalf("Encrypt: %v\ninput:\n%s", err, inputBytes)
 		}
 		if !stdjson.Valid(enc1.Bytes()) {
-			t.Fatalf("Encrypt produced invalid JSON:\n%s", enc1.Bytes())
+			ht.Fatalf("Encrypt produced invalid JSON:\n%s", enc1.Bytes())
 		}
 
 		// 2. Idempotence: second Encrypt must be a byte-for-byte no-op.
 		var enc2 bytes.Buffer
 		if _, err := Encrypt(bytes.NewReader(enc1.Bytes()), &enc2); err != nil {
-			t.Fatalf("second Encrypt: %v", err)
+			ht.Fatalf("second Encrypt: %v", err)
 		}
 		if !bytes.Equal(enc1.Bytes(), enc2.Bytes()) {
-			t.Fatalf("Encrypt not idempotent:\nfirst:\n%s\nsecond:\n%s", enc1.Bytes(), enc2.Bytes())
+			ht.Fatalf("Encrypt not idempotent:\nfirst:\n%s\nsecond:\n%s", enc1.Bytes(), enc2.Bytes())
 		}
 
 		// 3. Decrypt recovers exact semantic document (modulo session metadata).
 		var dec bytes.Buffer
 		if err := Decrypt(bytes.NewReader(enc1.Bytes()), &dec, v2Key1.keydir, ""); err != nil {
-			t.Fatalf("Decrypt: %v", err)
+			ht.Fatalf("Decrypt: %v", err)
 		}
 		var gotDec map[string]any
 		if err := stdjson.Unmarshal(dec.Bytes(), &gotDec); err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		if !reflect.DeepEqual(stripSessionFields(gotDec), plainObj) {
-			t.Fatalf("Decrypt mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotDec), plainObj)
+			ht.Fatalf("Decrypt mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotDec), plainObj)
 		}
 
 		// 4. Reencrypt: rotate v2->v2 or round-trip v2->v1->v2 and verify exact recovery.
-		switch rapid.IntRange(0, 2).Draw(t, "reencryptMode") {
+		switch hegel.Draw(ht, hegel.Integers(0, 2)) {
 		case 0:
 			var rotated bytes.Buffer
 			if _, err := Reencrypt(bytes.NewReader(enc1.Bytes()), &rotated, v2Key1.keydir, "", v2Key2.pub); err != nil {
-				t.Fatalf("Reencrypt v2->v2: %v", err)
+				ht.Fatalf("Reencrypt v2->v2: %v", err)
 			}
 			var decRot bytes.Buffer
 			if err := Decrypt(bytes.NewReader(rotated.Bytes()), &decRot, v2Key2.keydir, ""); err != nil {
-				t.Fatalf("Decrypt rotated: %v", err)
+				ht.Fatalf("Decrypt rotated: %v", err)
 			}
 			var gotRot map[string]any
 			if err := stdjson.Unmarshal(decRot.Bytes(), &gotRot); err != nil {
-				t.Fatal(err)
+				ht.Fatal(err)
 			}
 			wantRot := make(map[string]any, len(plainObj))
 			for k, v := range plainObj {
@@ -172,33 +183,32 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 			}
 			wantRot[ejsonjson.PublicKeyField] = v2Key2.pub
 			if !reflect.DeepEqual(stripSessionFields(gotRot), wantRot) {
-				t.Fatalf("Reencrypt decrypt mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotRot), wantRot)
+				ht.Fatalf("Reencrypt decrypt mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotRot), wantRot)
 			}
 			if hasActiveString {
 				if err := Decrypt(bytes.NewReader(rotated.Bytes()), &bytes.Buffer{}, v2Key1.keydir, ""); err == nil {
-					t.Fatal("previous key still decrypted rotated document")
+					ht.Fatal("previous key still decrypted rotated document")
 				}
 			}
 		case 1:
-			// v2 -> v1 downgrade -> v2 migration preserves all values.
 			var asV1 bytes.Buffer
 			if _, err := Reencrypt(bytes.NewReader(enc1.Bytes()), &asV1, v2Key1.keydir, "", v1Key.pub); err != nil {
-				t.Fatalf("Reencrypt v2->v1: %v", err)
+				ht.Fatalf("Reencrypt v2->v1: %v", err)
 			}
 			if strings.Contains(asV1.String(), crypto.SessionFieldPrefix) {
-				t.Fatalf("v2->v1 left session field behind:\n%s", asV1.String())
+				ht.Fatalf("v2->v1 left session field behind:\n%s", asV1.String())
 			}
 			var backV2 bytes.Buffer
 			if _, err := Reencrypt(bytes.NewReader(asV1.Bytes()), &backV2, v1Key.keydir, "", v2Key2.pub); err != nil {
-				t.Fatalf("Reencrypt v1->v2: %v", err)
+				ht.Fatalf("Reencrypt v1->v2: %v", err)
 			}
 			var decBack bytes.Buffer
 			if err := Decrypt(bytes.NewReader(backV2.Bytes()), &decBack, v2Key2.keydir, ""); err != nil {
-				t.Fatalf("Decrypt v1->v2: %v", err)
+				ht.Fatalf("Decrypt v1->v2: %v", err)
 			}
 			var gotBack map[string]any
 			if err := stdjson.Unmarshal(decBack.Bytes(), &gotBack); err != nil {
-				t.Fatal(err)
+				ht.Fatal(err)
 			}
 			wantBack := make(map[string]any, len(plainObj))
 			for k, v := range plainObj {
@@ -206,7 +216,7 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 			}
 			wantBack[ejsonjson.PublicKeyField] = v2Key2.pub
 			if !reflect.DeepEqual(stripSessionFields(gotBack), wantBack) {
-				t.Fatalf("v2->v1->v2 mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotBack), wantBack)
+				ht.Fatalf("v2->v1->v2 mismatch:\ngot:  %#v\nwant: %#v", stripSessionFields(gotBack), wantBack)
 			}
 		}
 	})
@@ -218,29 +228,29 @@ func TestPropV2RoundTripNestedDocuments(t *testing.T) {
 func TestPropV1EncryptBoundaryAndSeparation(t *testing.T) {
 	t.Parallel()
 	v1Key := newTestKey(t, "v1")
-	valGen := rapid.OneOf(
-		rapid.StringN(0, 32, 64),
-		rapid.Custom(func(t *rapid.T) string {
-			ver := rapid.SampledFrom([]string{"1", "2", "02", "+2", "9", "0", "01"}).Draw(t, "ver")
-			sid := rapid.StringMatching(`[0-9a-f]{32}`).Draw(t, "sid")
-			n := rapid.SampledFrom([]string{"0", "1", "01", "+1"}).Draw(t, "n")
-			b := rapid.SampledFrom([]string{"AAAA", "c3ludGhldGlj", "not-b64!!", "AA\nAA", ""}).Draw(t, "b")
+	valGen := hegel.OneOf(
+		hegel.Text().MaxSize(32),
+		hegel.Composite(func(tc hegel.TestCase) string {
+			ver := hegel.Draw(tc, hegel.SampledFrom([]string{"1", "2", "02", "+2", "9", "0", "01"}))
+			sid := hegel.Draw(tc, hegel.Text().Alphabet(propHexChars).MinSize(32).MaxSize(32))
+			n := hegel.Draw(tc, hegel.SampledFrom([]string{"0", "1", "01", "+1"}))
+			b := hegel.Draw(tc, hegel.SampledFrom([]string{"AAAA", "c3ludGhldGlj", "not-b64!!", "AA\nAA", ""}))
 			return fmt.Sprintf("EJ[%s:%s:%s:%s]", ver, sid, n, b)
 		}),
-		rapid.Custom(func(t *rapid.T) string {
-			ver := rapid.SampledFrom([]string{"0", "1", "2", "9"}).Draw(t, "lver")
-			f1 := rapid.StringMatching(`[A-Za-z0-9+=/]{44}`).Draw(t, "f1")
-			f2 := rapid.StringMatching(`[A-Za-z0-9+=/]{32}`).Draw(t, "f2")
-			f3 := rapid.StringMatching(`[A-Za-z0-9+=/]{1,12}`).Draw(t, "f3")
+		hegel.Composite(func(tc hegel.TestCase) string {
+			ver := hegel.Draw(tc, hegel.SampledFrom([]string{"0", "1", "2", "9"}))
+			f1 := hegel.Draw(tc, hegel.Text().Alphabet(propB64Chars).MinSize(44).MaxSize(44))
+			f2 := hegel.Draw(tc, hegel.Text().Alphabet(propB64Chars).MinSize(32).MaxSize(32))
+			f3 := hegel.Draw(tc, hegel.Text().Alphabet(propB64Chars).MinSize(1).MaxSize(12))
 			return fmt.Sprintf("EJ[%s:%s:%s:%s]", ver, f1, f2, f3)
 		}),
 	)
 
-	rapid.Check(t, func(t *rapid.T) {
-		val := valGen.Draw(t, "val")
+	hegel.Test(t, func(ht *hegel.T) {
+		val := hegel.Draw(ht, valGen)
 		vb, err := stdjson.Marshal(val)
 		if err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		doc := []byte(fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"v\": %s\n}\n", v1Key.pub, vb))
 
@@ -248,40 +258,43 @@ func TestPropV1EncryptBoundaryAndSeparation(t *testing.T) {
 		_, err = Encrypt(bytes.NewReader(doc), &enc)
 		if crypto.IsHybridBoxedMessage([]byte(val)) {
 			if err == nil || enc.Len() != 0 {
-				t.Fatalf("v1 Encrypt accepted valid v2 value %q (out=%d, err=%v)", val, enc.Len(), err)
+				ht.Fatalf("v1 Encrypt accepted valid v2 value %q (out=%d, err=%v)", val, enc.Len(), err)
 			}
 			return
 		}
 		if err != nil {
-			t.Fatalf("v1 Encrypt failed on %q: %v", val, err)
+			ht.Fatalf("v1 Encrypt failed on %q: %v", val, err)
 		}
 		var stored map[string]string
 		if err := stdjson.Unmarshal(enc.Bytes(), &stored); err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		if crypto.IsBoxedMessage([]byte(val)) {
 			if stored["v"] != val {
-				t.Fatalf("legacy-boxed value %q was modified to %q", val, stored["v"])
+				ht.Fatalf("legacy-boxed value %q was modified to %q", val, stored["v"])
 			}
 			return
 		}
 		if stored["v"] == val || !strings.HasPrefix(stored["v"], "EJ[1:") {
-			t.Fatalf("plaintext %q was not sealed as v1: %q", val, stored["v"])
+			ht.Fatalf("plaintext %q was not sealed as v1: %q", val, stored["v"])
 		}
 		var dec bytes.Buffer
 		if err := Decrypt(bytes.NewReader(enc.Bytes()), &dec, v1Key.keydir, ""); err != nil {
-			t.Fatalf("v1 Decrypt failed for %q: %v", val, err)
+			ht.Fatalf("v1 Decrypt failed for %q: %v", val, err)
 		}
 		var plain map[string]string
 		if err := stdjson.Unmarshal(dec.Bytes(), &plain); err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		if plain["v"] != val {
-			t.Fatalf("v1 round-trip mismatch: got %q, want %q", plain["v"], val)
+			ht.Fatalf("v1 round-trip mismatch: got %q, want %q", plain["v"], val)
 		}
 	})
 }
 
+// v2DocStateMachine drives a live v2 EJSON document through Hegel's stateful
+// engine (RunStateful), checking JSON validity at every step and exact
+// encryption/pruning/reencryption/decryption semantics across sequences.
 type v2DocStateMachine struct {
 	keys []testKey
 	cur  int
@@ -311,51 +324,54 @@ func (sm *v2DocStateMachine) allActiveEncrypted() bool {
 	return true
 }
 
-func (sm *v2DocStateMachine) setTopLevelStringField(t *rapid.T, key, value string) {
+func (sm *v2DocStateMachine) setTopLevelStringField(key, value string) error {
 	doc, err := ejsonjson.DeleteTopLevelField(sm.doc, key)
 	if err != nil {
-		t.Fatalf("DeleteTopLevelField(%q): %v", key, err)
+		return fmt.Errorf("DeleteTopLevelField(%q): %w", key, err)
 	}
 	kb, err := stdjson.Marshal(key)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	vb, err := stdjson.Marshal(value)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	trimmed := strings.TrimSpace(string(doc))
 	if !strings.HasSuffix(trimmed, "}") {
-		t.Fatalf("malformed doc: %s", doc)
+		return fmt.Errorf("malformed doc: %s", doc)
 	}
 	body := strings.TrimSuffix(trimmed, "}")
 	sm.doc = []byte(body + ",\n  " + string(kb) + ": " + string(vb) + "\n}\n")
+	return nil
 }
 
-func (sm *v2DocStateMachine) AddOrUpdatePlaintext(t *rapid.T) {
-	key := rapid.SampledFrom([]string{"a", "b", "c", "d", "e"}).Draw(t, "activeKey")
-	val := genSafePlaintext().Draw(t, "plaintext")
-	sm.setTopLevelStringField(t, key, val)
+func (sm *v2DocStateMachine) RuleAddOrUpdatePlaintext(tc hegel.TestCase) {
+	key := hegel.Draw(tc, hegel.SampledFrom([]string{"a", "b", "c", "d", "e"}))
+	val := hegel.Draw(tc, genSafePlaintext())
+	if err := sm.setTopLevelStringField(key, val); err != nil {
+		tc.Errorf("%v", err)
+	}
 	sm.activePlain[key] = val
 	sm.activeCipher[key] = ""
 }
 
-func (sm *v2DocStateMachine) DeleteActiveKey(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleDeleteActiveKey(tc hegel.TestCase) {
 	keys := sm.sortedKeys(sm.activePlain)
 	if len(keys) == 0 {
 		return
 	}
-	key := rapid.SampledFrom(keys).Draw(t, "delActive")
+	key := hegel.Draw(tc, hegel.SampledFrom(keys))
 	doc, err := ejsonjson.DeleteTopLevelField(sm.doc, key)
 	if err != nil {
-		t.Fatalf("DeleteTopLevelField(%q): %v", key, err)
+		tc.Errorf("DeleteTopLevelField(%q): %v", key, err)
 	}
 	sm.doc = doc
 	delete(sm.activePlain, key)
 	delete(sm.activeCipher, key)
 }
 
-func (sm *v2DocStateMachine) RenameActiveToSkipped(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleRenameActiveToSkipped(tc hegel.TestCase) {
 	var candidates []string
 	for _, k := range sm.sortedKeys(sm.activePlain) {
 		if sm.activeCipher[k] != "" {
@@ -367,25 +383,27 @@ func (sm *v2DocStateMachine) RenameActiveToSkipped(t *rapid.T) {
 	if len(candidates) == 0 {
 		return
 	}
-	key := rapid.SampledFrom(candidates).Draw(t, "renameKey")
+	key := hegel.Draw(tc, hegel.SampledFrom(candidates))
 	ct := sm.activeCipher[key]
 	pt := sm.activePlain[key]
 
 	doc, err := ejsonjson.DeleteTopLevelField(sm.doc, key)
 	if err != nil {
-		t.Fatal(err)
+		tc.Errorf("%v", err)
 	}
 	sm.doc = doc
 	delete(sm.activePlain, key)
 	delete(sm.activeCipher, key)
 
 	skippedKey := "_" + key
-	sm.setTopLevelStringField(t, skippedKey, ct)
+	if err := sm.setTopLevelStringField(skippedKey, ct); err != nil {
+		tc.Errorf("%v", err)
+	}
 	sm.skipped[skippedKey] = ct
 	sm.skippedBackupPT[skippedKey] = pt
 }
 
-func (sm *v2DocStateMachine) PromoteSkippedBackupToActive(t *rapid.T) {
+func (sm *v2DocStateMachine) RulePromoteSkippedBackupToActive(tc hegel.TestCase) {
 	var candidates []string
 	for _, sk := range sm.sortedKeys(sm.skippedBackupPT) {
 		activeKey := strings.TrimPrefix(sk, "_")
@@ -396,53 +414,57 @@ func (sm *v2DocStateMachine) PromoteSkippedBackupToActive(t *rapid.T) {
 	if len(candidates) == 0 {
 		return
 	}
-	sk := rapid.SampledFrom(candidates).Draw(t, "promoteKey")
+	sk := hegel.Draw(tc, hegel.SampledFrom(candidates))
 	activeKey := strings.TrimPrefix(sk, "_")
 	ct := sm.skipped[sk]
 	pt := sm.skippedBackupPT[sk]
 
 	doc, err := ejsonjson.DeleteTopLevelField(sm.doc, sk)
 	if err != nil {
-		t.Fatal(err)
+		tc.Errorf("%v", err)
 	}
 	sm.doc = doc
 	delete(sm.skipped, sk)
 	delete(sm.skippedBackupPT, sk)
 
-	sm.setTopLevelStringField(t, activeKey, ct)
+	if err := sm.setTopLevelStringField(activeKey, ct); err != nil {
+		tc.Errorf("%v", err)
+	}
 	sm.activePlain[activeKey] = pt
 	sm.activeCipher[activeKey] = ct
 }
 
-func (sm *v2DocStateMachine) DeleteSkippedKey(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleDeleteSkippedKey(tc hegel.TestCase) {
 	keys := sm.sortedKeys(sm.skipped)
 	if len(keys) == 0 {
 		return
 	}
-	sk := rapid.SampledFrom(keys).Draw(t, "delSkipped")
+	sk := hegel.Draw(tc, hegel.SampledFrom(keys))
 	doc, err := ejsonjson.DeleteTopLevelField(sm.doc, sk)
 	if err != nil {
-		t.Fatal(err)
+		tc.Errorf("%v", err)
 	}
 	sm.doc = doc
 	delete(sm.skipped, sk)
 	delete(sm.skippedBackupPT, sk)
 }
 
-func (sm *v2DocStateMachine) AddSkippedComment(t *rapid.T) {
-	sk := rapid.SampledFrom([]string{"_note", "_example"}).Draw(t, "commentKey")
+func (sm *v2DocStateMachine) RuleAddSkippedComment(tc hegel.TestCase) {
+	sk := hegel.Draw(tc, hegel.SampledFrom([]string{"_note", "_example"}))
 	if _, isBackup := sm.skippedBackupPT[sk]; isBackup {
 		return
 	}
-	val := rapid.SampledFrom([]string{
+	val := hegel.Draw(tc, hegel.SampledFrom([]string{
 		"just a plain comment",
 		"EJ[2:00000000000000000000000000000000:0:AAAA]",
-	}).Draw(t, "commentVal")
-	sm.setTopLevelStringField(t, sk, val)
+	}))
+	if err := sm.setTopLevelStringField(sk, val); err != nil {
+		tc.Errorf("%v", err)
+	}
 	sm.skipped[sk] = val
 }
 
-func (sm *v2DocStateMachine) Encrypt(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleEncrypt(tc hegel.TestCase) {
 	prevCiphers := make(map[string]string, len(sm.activeCipher))
 	for k, v := range sm.activeCipher {
 		if v != "" {
@@ -451,7 +473,7 @@ func (sm *v2DocStateMachine) Encrypt(t *rapid.T) {
 	}
 	prevSessions, err := ejsonjson.ExtractSessions(sm.doc)
 	if err != nil {
-		t.Fatalf("ExtractSessions before Encrypt: %v", err)
+		tc.Errorf("ExtractSessions before Encrypt: %v", err)
 	}
 	hadSessions := make(map[string]struct{}, len(prevSessions))
 	for _, s := range prevSessions {
@@ -460,43 +482,43 @@ func (sm *v2DocStateMachine) Encrypt(t *rapid.T) {
 
 	var out bytes.Buffer
 	if _, err := Encrypt(bytes.NewReader(sm.doc), &out); err != nil {
-		t.Fatalf("Encrypt failed: %v\ndoc:\n%s", err, sm.doc)
+		tc.Errorf("Encrypt failed: %v\ndoc:\n%s", err, sm.doc)
 	}
 	sm.doc = out.Bytes()
 
-	// Idempotence: a second Encrypt must be a byte-for-byte no-op (zero HPKE ops).
+	// Idempotence: a second Encrypt must be a byte-for-byte no-op.
 	var again bytes.Buffer
 	if _, err := Encrypt(bytes.NewReader(sm.doc), &again); err != nil {
-		t.Fatalf("second Encrypt failed: %v", err)
+		tc.Errorf("second Encrypt failed: %v", err)
 	}
 	if !bytes.Equal(sm.doc, again.Bytes()) {
-		t.Fatalf("Encrypt not idempotent:\nfirst:\n%s\nsecond:\n%s", sm.doc, again.Bytes())
+		tc.Errorf("Encrypt not idempotent:\nfirst:\n%s\nsecond:\n%s", sm.doc, again.Bytes())
 	}
 
 	var parsed map[string]string
 	if err := stdjson.Unmarshal(sm.doc, &parsed); err != nil {
-		t.Fatalf("invalid JSON after Encrypt: %v", err)
+		tc.Errorf("invalid JSON after Encrypt: %v", err)
 	}
 
 	wantSessions := make(map[string]struct{})
 	for k := range sm.activePlain {
 		ct, ok := parsed[k]
 		if !ok {
-			t.Fatalf("active key %q missing after Encrypt", k)
+			tc.Errorf("active key %q missing after Encrypt", k)
 		}
 		sid, ok := crypto.HybridBoxedSessionID([]byte(ct))
 		if !ok {
-			t.Fatalf("active key %q not sealed as v2 ciphertext: %q", k, ct)
+			tc.Errorf("active key %q not sealed as v2 ciphertext: %q", k, ct)
 		}
 		if prev, had := prevCiphers[k]; had && ct != prev {
-			t.Fatalf("already-encrypted key %q changed on Encrypt", k)
+			tc.Errorf("already-encrypted key %q changed on Encrypt", k)
 		}
 		sm.activeCipher[k] = ct
 		wantSessions[sid] = struct{}{}
 	}
 	for sk, val := range sm.skipped {
 		if parsed[sk] != val {
-			t.Fatalf("skipped key %q modified: got %q, want %q", sk, parsed[sk], val)
+			tc.Errorf("skipped key %q modified: got %q, want %q", sk, parsed[sk], val)
 		}
 		if sid, ok := crypto.HybridBoxedSessionID([]byte(val)); ok {
 			if _, existed := hadSessions[sid]; existed {
@@ -507,22 +529,22 @@ func (sm *v2DocStateMachine) Encrypt(t *rapid.T) {
 
 	gotSessions, err := ejsonjson.ExtractSessions(sm.doc)
 	if err != nil {
-		t.Fatalf("ExtractSessions after Encrypt: %v", err)
+		tc.Errorf("ExtractSessions after Encrypt: %v", err)
 	}
 	gotSet := make(map[string]struct{}, len(gotSessions))
 	for _, s := range gotSessions {
 		gotSet[s.ID] = struct{}{}
 	}
 	if !reflect.DeepEqual(gotSet, wantSessions) {
-		t.Fatalf("session set mismatch after Encrypt:\ngot:  %v\nwant: %v\ndoc:\n%s", gotSet, wantSessions, sm.doc)
+		tc.Errorf("session set mismatch after Encrypt:\ngot:  %v\nwant: %v\ndoc:\n%s", gotSet, wantSessions, sm.doc)
 	}
 }
 
-func (sm *v2DocStateMachine) Reencrypt(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleReencrypt(tc hegel.TestCase) {
 	if !sm.allActiveEncrypted() {
 		return
 	}
-	rotate := rapid.Bool().Draw(t, "rotate")
+	rotate := hegel.Draw(tc, hegel.Booleans())
 	targetIdx := sm.cur
 	newPub := ""
 	if rotate {
@@ -532,7 +554,7 @@ func (sm *v2DocStateMachine) Reencrypt(t *rapid.T) {
 
 	sessions, err := ejsonjson.ExtractSessions(sm.doc)
 	if err != nil {
-		t.Fatalf("ExtractSessions: %v", err)
+		tc.Errorf("ExtractSessions: %v", err)
 	}
 	present := make(map[string]struct{}, len(sessions))
 	for _, s := range sessions {
@@ -553,15 +575,15 @@ func (sm *v2DocStateMachine) Reencrypt(t *rapid.T) {
 	_, err = Reencrypt(bytes.NewReader(sm.doc), &out, sm.keys[sm.cur].keydir, "", newPub)
 	if blockingSID != "" {
 		if err == nil {
-			t.Fatalf("Reencrypt succeeded despite skipped field %q referencing removed session %s:\n%s", blockingKey, blockingSID, sm.doc)
+			tc.Errorf("Reencrypt succeeded despite skipped field %q referencing removed session %s:\n%s", blockingKey, blockingSID, sm.doc)
 		}
 		if out.Len() != 0 {
-			t.Fatalf("refused Reencrypt wrote %d bytes", out.Len())
+			tc.Errorf("refused Reencrypt wrote %d bytes", out.Len())
 		}
 		return
 	}
 	if err != nil {
-		t.Fatalf("Reencrypt failed unexpectedly: %v\ndoc:\n%s", err, sm.doc)
+		tc.Errorf("Reencrypt failed unexpectedly: %v\ndoc:\n%s", err, sm.doc)
 	}
 
 	sm.doc = out.Bytes()
@@ -569,30 +591,26 @@ func (sm *v2DocStateMachine) Reencrypt(t *rapid.T) {
 
 	afterSessions, err := ejsonjson.ExtractSessions(sm.doc)
 	if err != nil {
-		t.Fatalf("ExtractSessions after Reencrypt: %v", err)
+		tc.Errorf("ExtractSessions after Reencrypt: %v", err)
 	}
 	wantCount := 0
 	if len(sm.activePlain) > 0 {
 		wantCount = 1
 	}
 	if len(afterSessions) != wantCount {
-		t.Fatalf("expected %d session(s) after Reencrypt, got %d", wantCount, len(afterSessions))
+		tc.Errorf("expected %d session(s) after Reencrypt, got %d", wantCount, len(afterSessions))
 	}
 
 	var parsed map[string]string
 	if err := stdjson.Unmarshal(sm.doc, &parsed); err != nil {
-		t.Fatal(err)
+		tc.Errorf("%v", err)
 	}
 	for k := range sm.activePlain {
 		sm.activeCipher[k] = parsed[k]
 	}
 }
 
-// VerifyAdversarialRefusals mutates a copy of the current encrypted document
-// with known-invalid conditions (duplicate active ciphertext, missing session,
-// duplicate _public_key, duplicate session) and verifies both Encrypt and
-// Decrypt fail closed with zero output bytes.
-func (sm *v2DocStateMachine) VerifyAdversarialRefusals(t *rapid.T) {
+func (sm *v2DocStateMachine) RuleVerifyAdversarialRefusals(tc hegel.TestCase) {
 	if !sm.allActiveEncrypted() || len(sm.activePlain) == 0 {
 		return
 	}
@@ -600,11 +618,11 @@ func (sm *v2DocStateMachine) VerifyAdversarialRefusals(t *rapid.T) {
 	ct := sm.activeCipher[k]
 	sid, ok := crypto.HybridBoxedSessionID([]byte(ct))
 	if !ok {
-		t.Fatalf("active key %q not encrypted", k)
+		tc.Errorf("active key %q not encrypted", k)
 	}
 
 	var mutated []byte
-	switch rapid.IntRange(0, 3).Draw(t, "mutation") {
+	switch hegel.Draw(tc, hegel.Integers(0, 3)) {
 	case 0: // duplicate active ciphertext -> duplicate v2 nonce
 		trimmed := strings.TrimSuffix(strings.TrimSpace(string(sm.doc)), "}")
 		mutated = []byte(trimmed + fmt.Sprintf(",\n  \"dup_copy\": %q\n}\n", ct))
@@ -612,7 +630,7 @@ func (sm *v2DocStateMachine) VerifyAdversarialRefusals(t *rapid.T) {
 		var err error
 		mutated, err = ejsonjson.DeleteTopLevelField(sm.doc, crypto.SessionFieldPrefix+sid)
 		if err != nil {
-			t.Fatal(err)
+			tc.Errorf("%v", err)
 		}
 	case 2: // duplicate _public_key
 		mutated = []byte(strings.Replace(string(sm.doc), "{\n", fmt.Sprintf("{\n  \"_public_key\": %q,\n", sm.keys[sm.cur].pub), 1))
@@ -626,40 +644,40 @@ func (sm *v2DocStateMachine) VerifyAdversarialRefusals(t *rapid.T) {
 
 	var encOut, decOut bytes.Buffer
 	if _, err := Encrypt(bytes.NewReader(mutated), &encOut); err == nil || encOut.Len() != 0 {
-		t.Fatalf("Encrypt accepted mutated doc (out=%d, err=%v):\n%s", encOut.Len(), err, mutated)
+		tc.Errorf("Encrypt accepted mutated doc (out=%d, err=%v):\n%s", encOut.Len(), err, mutated)
 	}
 	if err := Decrypt(bytes.NewReader(mutated), &decOut, sm.keys[sm.cur].keydir, ""); err == nil || decOut.Len() != 0 {
-		t.Fatalf("Decrypt accepted mutated doc (out=%d, err=%v):\n%s", decOut.Len(), err, mutated)
+		tc.Errorf("Decrypt accepted mutated doc (out=%d, err=%v):\n%s", decOut.Len(), err, mutated)
 	}
 }
 
-func (sm *v2DocStateMachine) verifyDecrypt(t *rapid.T) {
+func (sm *v2DocStateMachine) InvariantValidJSON(tc hegel.TestCase) {
+	if !stdjson.Valid(sm.doc) {
+		tc.Errorf("document is not valid JSON:\n%s", sm.doc)
+	}
+}
+
+func (sm *v2DocStateMachine) verifyDecrypt(tc hegel.TestCase) {
 	var dec bytes.Buffer
 	if err := Decrypt(bytes.NewReader(sm.doc), &dec, sm.keys[sm.cur].keydir, ""); err != nil {
-		t.Fatalf("Decrypt failed: %v\ndoc:\n%s", err, sm.doc)
+		tc.Errorf("Decrypt failed: %v\ndoc:\n%s", err, sm.doc)
 	}
 	var got map[string]string
 	if err := stdjson.Unmarshal(dec.Bytes(), &got); err != nil {
-		t.Fatalf("decrypted output invalid JSON: %v", err)
+		tc.Errorf("decrypted output invalid JSON: %v", err)
 	}
 	if got[ejsonjson.PublicKeyField] != sm.keys[sm.cur].pub {
-		t.Fatalf("_public_key mismatch after Decrypt")
+		tc.Errorf("_public_key mismatch after Decrypt")
 	}
 	for k, want := range sm.activePlain {
 		if got[k] != want {
-			t.Fatalf("active key %q: decrypted %q, want %q", k, got[k], want)
+			tc.Errorf("active key %q: decrypted %q, want %q", k, got[k], want)
 		}
 	}
 	for sk, want := range sm.skipped {
 		if got[sk] != want {
-			t.Fatalf("skipped key %q: got %q, want %q", sk, got[sk], want)
+			tc.Errorf("skipped key %q: got %q, want %q", sk, got[sk], want)
 		}
-	}
-}
-
-func (sm *v2DocStateMachine) Check(t *rapid.T) {
-	if !stdjson.Valid(sm.doc) {
-		t.Fatalf("document is not valid JSON:\n%s", sm.doc)
 	}
 }
 
@@ -670,7 +688,7 @@ func TestPropV2DocumentStateMachine(t *testing.T) {
 		newTestKey(t, "v2"),
 		newTestKey(t, "v2"),
 	}
-	rapid.Check(t, func(t *rapid.T) {
+	hegel.Test(t, func(ht *hegel.T) {
 		sm := &v2DocStateMachine{
 			keys:            keys,
 			cur:             0,
@@ -680,44 +698,12 @@ func TestPropV2DocumentStateMachine(t *testing.T) {
 			skipped:         make(map[string]string),
 			skippedBackupPT: make(map[string]string),
 		}
-		// Bound traces to 1..14 transitions: sufficient for multi-session
-		// accumulation, rename-to-underscore pruning, backup promotion,
-		// compaction/rotation, and adversarial refusal checks while keeping
-		// `-race` runtime short.
-		steps := rapid.IntRange(1, 14).Draw(t, "steps")
-		for i := range steps {
-			switch rapid.IntRange(0, 9).Draw(t, fmt.Sprintf("act_%d", i)) {
-			case 0, 1:
-				sm.AddOrUpdatePlaintext(t)
-			case 2:
-				if len(sm.activePlain) > 0 {
-					sm.DeleteActiveKey(t)
-				}
-			case 3:
-				sm.RenameActiveToSkipped(t)
-			case 4:
-				sm.PromoteSkippedBackupToActive(t)
-			case 5:
-				if len(sm.skipped) > 0 {
-					sm.DeleteSkippedKey(t)
-				}
-			case 6:
-				sm.AddSkippedComment(t)
-			case 7:
-				sm.Encrypt(t)
-			case 8:
-				if sm.allActiveEncrypted() {
-					sm.Reencrypt(t)
-				}
-			case 9:
-				if sm.allActiveEncrypted() && len(sm.activePlain) > 0 {
-					sm.VerifyAdversarialRefusals(t)
-				}
-			}
-			sm.Check(t)
-		}
-		sm.Encrypt(t)
-		sm.verifyDecrypt(t)
+		hegel.RunStateful(ht, sm,
+			hegel.WithStatefulStepCount(14),
+			hegel.WithAlwaysCheckInvariants("InvariantValidJSON"),
+		)
+		sm.RuleEncrypt(ht)
+		sm.verifyDecrypt(ht)
 	})
 }
 
@@ -745,9 +731,9 @@ func TestPropV2ConcurrentBranchMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rapid.Check(t, func(t *rapid.T) {
-		branchASecrets := rapid.SliceOfN(genSafePlaintext(), 1, 3).Draw(t, "branchA")
-		branchBSecrets := rapid.SliceOfN(genSafePlaintext(), 1, 3).Draw(t, "branchB")
+	hegel.Test(t, func(ht *hegel.T) {
+		branchASecrets := hegel.Draw(ht, hegel.Lists(genSafePlaintext()).MinSize(1).MaxSize(3))
+		branchBSecrets := hegel.Draw(ht, hegel.Lists(genSafePlaintext()).MinSize(1).MaxSize(3))
 
 		addAndEncrypt := func(prefix string, vals []string) ([]byte, map[string]string) {
 			trimmed := strings.TrimSuffix(strings.TrimSpace(string(baseEnc)), "}")
@@ -760,11 +746,11 @@ func TestPropV2ConcurrentBranchMerge(t *testing.T) {
 			b.WriteString("\n}\n")
 			var out bytes.Buffer
 			if _, err := Encrypt(strings.NewReader(b.String()), &out); err != nil {
-				t.Fatalf("Encrypt branch %s: %v", prefix, err)
+				ht.Fatalf("Encrypt branch %s: %v", prefix, err)
 			}
 			var m map[string]string
 			if err := stdjson.Unmarshal(out.Bytes(), &m); err != nil {
-				t.Fatal(err)
+				ht.Fatal(err)
 			}
 			return out.Bytes(), m
 		}
@@ -773,7 +759,7 @@ func TestPropV2ConcurrentBranchMerge(t *testing.T) {
 		encB, mapB := addAndEncrypt("b", branchBSecrets)
 		sessionsB, err := ejsonjson.ExtractSessions(encB)
 		if err != nil || len(sessionsB) != 2 {
-			t.Fatalf("expected 2 sessions in branch B, got %d (err=%v)", len(sessionsB), err)
+			ht.Fatalf("expected 2 sessions in branch B, got %d (err=%v)", len(sessionsB), err)
 		}
 
 		// Merge: start with branch A's document, splice in branch B's new session and new fields.
@@ -785,7 +771,7 @@ func TestPropV2ConcurrentBranchMerge(t *testing.T) {
 		}
 		merged, err := ejsonjson.InsertSession(encA, sessB)
 		if err != nil {
-			t.Fatalf("InsertSession merge: %v", err)
+			ht.Fatalf("InsertSession merge: %v", err)
 		}
 		trimmed := strings.TrimSuffix(strings.TrimSpace(string(merged)), "}")
 		var mb strings.Builder
@@ -801,54 +787,54 @@ func TestPropV2ConcurrentBranchMerge(t *testing.T) {
 		// 1. Encrypt on merged doc is a byte-for-byte no-op (all 3 sessions kept, distinct (sid, 0)).
 		var reenc bytes.Buffer
 		if _, err := Encrypt(bytes.NewReader(merged), &reenc); err != nil {
-			t.Fatalf("Encrypt merged doc: %v", err)
+			ht.Fatalf("Encrypt merged doc: %v", err)
 		}
 		if !bytes.Equal(reenc.Bytes(), merged) {
-			t.Fatal("Encrypt modified an already-encrypted merged document")
+			ht.Fatal("Encrypt modified an already-encrypted merged document")
 		}
 
 		// 2. Losing branch B's session during a bad merge causes Encrypt to fail closed naming sessB.ID.
 		badMerge, err := ejsonjson.DeleteTopLevelField(merged, sessB.FieldName())
 		if err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		var badOut bytes.Buffer
 		if _, err := Encrypt(bytes.NewReader(badMerge), &badOut); err == nil || !strings.Contains(err.Error(), sessB.ID) || badOut.Len() != 0 {
-			t.Fatalf("Encrypt did not refuse bad merge naming %s: out=%d err=%v", sessB.ID, badOut.Len(), err)
+			ht.Fatalf("Encrypt did not refuse bad merge naming %s: out=%d err=%v", sessB.ID, badOut.Len(), err)
 		}
 
 		// 3. Either decrypt the 3-session merge directly, or compact 3 -> 1 via Reencrypt and decrypt.
 		toDecrypt := merged
-		if rapid.Bool().Draw(t, "compact") {
+		if hegel.Draw(ht, hegel.Booleans()) {
 			var compacted bytes.Buffer
 			if _, err := Reencrypt(bytes.NewReader(merged), &compacted, key.keydir, "", ""); err != nil {
-				t.Fatalf("Reencrypt merged doc: %v", err)
+				ht.Fatalf("Reencrypt merged doc: %v", err)
 			}
 			compSessions, err := ejsonjson.ExtractSessions(compacted.Bytes())
 			if err != nil || len(compSessions) != 1 {
-				t.Fatalf("expected 1 session after compaction, got %d (err=%v)", len(compSessions), err)
+				ht.Fatalf("expected 1 session after compaction, got %d (err=%v)", len(compSessions), err)
 			}
 			toDecrypt = compacted.Bytes()
 		}
 		var dec bytes.Buffer
 		if err := Decrypt(bytes.NewReader(toDecrypt), &dec, key.keydir, ""); err != nil {
-			t.Fatalf("Decrypt merged doc: %v", err)
+			ht.Fatalf("Decrypt merged doc: %v", err)
 		}
 		var got map[string]string
 		if err := stdjson.Unmarshal(dec.Bytes(), &got); err != nil {
-			t.Fatal(err)
+			ht.Fatal(err)
 		}
 		if got["base"] != baseSecret {
-			t.Fatalf("base mismatch: got %q, want %q", got["base"], baseSecret)
+			ht.Fatalf("base mismatch: got %q, want %q", got["base"], baseSecret)
 		}
 		for i, want := range branchASecrets {
 			if got[fmt.Sprintf("a_%d", i)] != want {
-				t.Fatalf("a_%d mismatch: got %q, want %q", i, got[fmt.Sprintf("a_%d", i)], want)
+				ht.Fatalf("a_%d mismatch: got %q, want %q", i, got[fmt.Sprintf("a_%d", i)], want)
 			}
 		}
 		for i, want := range branchBSecrets {
 			if got[fmt.Sprintf("b_%d", i)] != want {
-				t.Fatalf("b_%d mismatch: got %q, want %q", i, got[fmt.Sprintf("b_%d", i)], want)
+				ht.Fatalf("b_%d mismatch: got %q, want %q", i, got[fmt.Sprintf("b_%d", i)], want)
 			}
 		}
 	})
